@@ -59,6 +59,7 @@ class ResidualQatMlp(nn.Module):
         model_kind: int,
         dropout: float = 0.2,
         qat_enabled: bool = True,
+        residual_layers: Sequence[bool] | None = None,
     ) -> None:
         super().__init__()
         if len(dims) < 2:
@@ -73,10 +74,25 @@ class ResidualQatMlp(nn.Module):
                 for i in range(len(self.dims) - 1)
             ]
         )
-        self.has_residuals = [
-            (self.dims[i] == self.dims[i + 1]) and (i < len(self.layers) - 1)
-            for i in range(len(self.layers))
-        ]
+        if residual_layers is not None:
+            if len(residual_layers) != len(self.layers):
+                raise ValueError("residual_layers length must match number of layers")
+            self.has_residuals = [bool(r) for r in residual_layers]
+        else:
+            self.has_residuals = [
+                (self.dims[i] == self.dims[i + 1]) and (i < len(self.layers) - 1)
+                for i in range(len(self.layers))
+            ]
+        self.register_buffer("input_mean", torch.zeros(self.dims[0], dtype=torch.float32))
+        self.register_buffer("input_inv_std", torch.ones(self.dims[0], dtype=torch.float32))
+
+    @torch.no_grad()
+    def set_input_norm(self, mean: np.ndarray | torch.Tensor, inv_std: np.ndarray | torch.Tensor) -> None:
+        """Store per-feature mean and inverse std buffers for forward normalization and export folding."""
+        m = torch.as_tensor(mean, dtype=torch.float32, device=self.input_mean.device).reshape(self.dims[0])
+        s = torch.as_tensor(inv_std, dtype=torch.float32, device=self.input_inv_std.device).reshape(self.dims[0])
+        self.input_mean.copy_(m)
+        self.input_inv_std.copy_(s)
 
     def set_qat_enabled(self, enabled: bool) -> None:
         for layer in self.layers:
@@ -84,7 +100,7 @@ class ResidualQatMlp(nn.Module):
                 layer.qat_enabled = enabled
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = x
+        h = (x - self.input_mean) * self.input_inv_std
         last_idx = len(self.layers) - 1
         for idx, layer in enumerate(self.layers):
             out = layer(h)
@@ -96,15 +112,29 @@ class ResidualQatMlp(nn.Module):
             h = out
         return h
 
+    @torch.no_grad()
     def export_quantized_layers(
         self,
     ) -> list[tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray]]:
-        """Export layer descriptors and per-channel INT8 tensors for KMLP v1."""
+        """Export layer descriptors and per-channel INT8 tensors for KMLP v1 (with folded Layer 0 norm)."""
         exported: list[tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray]] = []
         last_idx = len(self.layers) - 1
+        mean = self.input_mean.detach().cpu().float()
+        inv_std = self.input_inv_std.detach().cpu().float()
         for idx, layer in enumerate(self.layers):
             assert isinstance(layer, QatLinear)
-            scales, biases, weights_i8 = layer.export_int8()
+            if idx == 0:
+                w0 = layer.weight.detach().cpu().float()
+                b0 = layer.bias.detach().cpu().float()
+                w0_folded = w0 * inv_std.unsqueeze(0)
+                b0_folded = b0 - (w0 * (mean * inv_std).unsqueeze(0)).sum(dim=1)
+                scales_t = w0_folded.abs().amax(dim=1).clamp_min(1e-8) / 127.0
+                q0 = torch.clamp(torch.round(w0_folded / scales_t.unsqueeze(1)), -127.0, 127.0).to(torch.int8)
+                scales = scales_t.numpy().astype(np.float32)
+                biases = b0_folded.numpy().astype(np.float32)
+                weights_i8 = q0.numpy().astype(np.int8)
+            else:
+                scales, biases, weights_i8 = layer.export_int8()
             activation = 0 if idx == last_idx else 1
             has_residual = 1 if self.has_residuals[idx] else 0
             exported.append(
@@ -121,13 +151,14 @@ class ResidualQatMlp(nn.Module):
         return exported
 
 
-def build_corner_mlp(dropout: float = 0.2, qat_enabled: bool = True) -> ResidualQatMlp:
-    """Build Corner MLP [36, 256, 384, 256, 64, 4] (model_kind = 1)."""
+def build_corner_mlp(dropout: float = 0.10, qat_enabled: bool = True) -> ResidualQatMlp:
+    """Build Corner MLP [48, 320, 320, 320, 96, 4] (model_kind = 1) with Layer 2 residual."""
     return ResidualQatMlp(
-        dims=[36, 256, 384, 256, 64, 4],
+        dims=[48, 320, 320, 320, 96, 4],
         model_kind=1,
         dropout=dropout,
         qat_enabled=qat_enabled,
+        residual_layers=[False, False, True, False, False],
     )
 
 

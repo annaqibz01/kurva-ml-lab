@@ -57,7 +57,7 @@ def test_small_dataset_build_and_two_stage_qat(tmp_path: Path) -> None:
     p_npz = build_profile_dataset(tmp_path / "profile.npz", num_samples=64, raw_dir=raw_dir, workers=1, seed=11)
 
     c_data = np.load(c_npz)
-    assert c_data["features"].shape == (160, 36)
+    assert c_data["features"].shape == (160, 48)
     p_data = np.load(p_npz)
     assert p_data["features"].shape == (64, 64)
     assert p_data["q_dom"].shape == (64,)
@@ -77,5 +77,5 @@ def test_small_dataset_build_and_two_stage_qat(tmp_path: Path) -> None:
         checkpoint_path=tmp_path / "p.pt",
         data_path=p_npz,
     )
-    assert c_bin.stat().st_size == 230_400
+    assert c_bin.stat().st_size == 259_968
     assert p_bin.stat().st_size == 1_762_560

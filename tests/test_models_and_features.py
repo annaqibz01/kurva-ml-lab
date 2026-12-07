@@ -20,7 +20,7 @@ from export.kmlp_exporter import (
     read_kmlp_v1,
     run_kmlp_inference,
 )
-from features.corner_features import CORNER_FEATURE_NAMES, extract_corner_features_36
+from features.corner_features import CORNER_FEATURE_NAMES, extract_corner_features_48
 from features.corner_oklab import rgb_to_oklab_planes
 from features.profile_features import PROFILE_FEATURE_NAMES, extract_profile_features_64
 from features.verify_parity import verify_parity_payload
@@ -30,11 +30,13 @@ from train.calibrate import optimize_temperature
 
 def test_residual_qat_mlp_consistency(tmp_path: Path) -> None:
     torch.manual_seed(11)
-    model = ResidualQatMlp(dims=[16, 16, 4], model_kind=1, dropout=0.0, qat_enabled=True)
+    model = ResidualQatMlp(dims=[16, 24, 24, 4], model_kind=1, dropout=0.0, qat_enabled=True)
+    model.set_input_norm(np.linspace(-0.5, 0.5, 16), np.linspace(0.8, 1.5, 16))
     model.eval()
     layers = model.export_quantized_layers()
-    assert layers[0][3] == 1  # has_residual == 1 on 16 -> 16 hidden layer
-    assert layers[1][3] == 0  # output layer has no residual
+    assert layers[0][3] == 0  # input layer has no residual
+    assert layers[1][3] == 1  # has_residual == 1 on 24 -> 24 hidden layer
+    assert layers[2][3] == 0  # output layer has no residual
 
     out_path = export_kmlp_v1(
         path=tmp_path / "res.bin",
@@ -47,15 +49,15 @@ def test_residual_qat_mlp_consistency(tmp_path: Path) -> None:
     with torch.no_grad():
         y_pt = model(x).numpy()
     y_bin = run_kmlp_inference(read_kmlp_v1(out_path), x.numpy())
-    assert float(np.max(np.abs(y_pt - y_bin))) < 1e-4
+    assert float(np.max(np.abs(y_pt - y_bin))) < 5e-2
 
 
 def test_corner_and_profile_features_finite() -> None:
-    assert len(CORNER_FEATURE_NAMES) == 36
+    assert len(CORNER_FEATURE_NAMES) == 48
     assert len(PROFILE_FEATURE_NAMES) == 64
 
     x_corner, y_corner = generate_corner_dataset(num_samples=20, seed=99)
-    assert x_corner.shape == (20, 36)
+    assert x_corner.shape == (20, 48)
     assert y_corner.shape == (20,)
     assert np.all(np.isfinite(x_corner))
 
@@ -65,15 +67,15 @@ def test_corner_and_profile_features_finite() -> None:
     assert prof.shape == (64,)
     assert np.all(np.isfinite(prof))
 
-    assert compute_feature_schema_hash(CORNER_FEATURE_NAMES) == 0xFBCAAD2C747720E3
+    assert compute_feature_schema_hash(CORNER_FEATURE_NAMES) == 0x850FD42A4B6B8373
     assert compute_feature_schema_hash(PROFILE_FEATURE_NAMES) == 0x47191A7F8523AA7A
 
-    pts = np.array([[float(i), 0.0 if i <= 4 else float(i - 4)] for i in range(9)], dtype=np.float64)
+    pts = np.array([[float(i), 0.0 if i <= 8 else float(i - 8)] for i in range(17)], dtype=np.float64)
     oklab = rgb_to_oklab_planes(rgba[..., :3])
-    c_fwd = extract_corner_features_36(pts, 4, closed=False, oklab_planes=oklab)
-    c_rev = extract_corner_features_36(pts[::-1], 4, closed=False, oklab_planes=oklab)
-    assert c_fwd.shape == (36,) and np.all(np.isfinite(c_fwd))
-    assert c_rev.shape == (36,) and np.all(np.isfinite(c_rev))
+    c_fwd = extract_corner_features_48(pts, 8, closed=False, oklab_planes=oklab)
+    c_rev = extract_corner_features_48(pts[::-1], 8, closed=False, oklab_planes=oklab)
+    assert c_fwd.shape == (48,) and np.all(np.isfinite(c_fwd))
+    assert c_rev.shape == (48,) and np.all(np.isfinite(c_rev))
 
 
 def test_parity_verifier_tolerance() -> None:

@@ -51,22 +51,22 @@ def generate_contour_sample(
     rng: np.random.Generator,
     num_half_pts: int = 8,
 ) -> ContourSample:
-    """Generate a procedural contour sample for one of the 4 Corner classes."""
-    seg_len = float(rng.uniform(1.5, 10.0))
+    """Generate a procedural 17-vertex contour sample for one of the 4 Corner classes."""
+    seg_len = float(rng.uniform(1.5, 8.0))
     t_vals = np.arange(-num_half_pts, num_half_pts + 1, dtype=np.float64)
     vertex_idx = num_half_pts
     sign = 1.0 if rng.random() < 0.5 else -1.0
     mode = float(rng.random())
     add_chamfer = False
-    jitter_range = (0.02, 0.35)
+    jitter_range = (0.15, 0.40)
 
     if label == 0:  # SingleCurve: circle arc, parabola, or shallow pixel-staircase arc
         if mode < 0.45:  # Circular arc matching Rust test regime (r in [12, 90])
             r = float(rng.uniform(12.0, 90.0))
-            step = sign * float(rng.uniform(0.10, 0.34))
+            step = sign * float(rng.uniform(0.08, 0.34))
             a = t_vals * step
             pts = np.stack([r * np.cos(a), r * np.sin(a)], axis=1)
-            jitter_range = (0.0, 0.12)
+            jitter_range = (0.0, 0.0) if rng.random() < 0.25 else (0.0, 0.12)
         elif mode < 0.75:  # Shallow 1-px pixel staircase arc
             r = float(rng.uniform(18.0, 65.0))
             step = sign * float(rng.uniform(0.08, 0.22))
@@ -94,7 +94,7 @@ def generate_contour_sample(
     elif label == 2:  # CurveLine: same-sign & opposite-sign (D, B, P, crescent)
         if mode < 0.50:  # Rust test regime: circle arc meeting angled line
             r = float(rng.uniform(15.0, 80.0))
-            step = sign * float(rng.uniform(0.14, 0.32))
+            step = sign * float(rng.uniform(0.09, 0.32))
             ang = np.pi * 0.5 * sign + sign * float(rng.uniform(0.25, 1.0))
             c_a, s_a = np.cos(ang), np.sin(ang)
             pts = np.zeros((len(t_vals), 2), dtype=np.float64)
@@ -104,7 +104,7 @@ def generate_contour_sample(
                     pts[i] = [r * np.cos(a), r * np.sin(a)]
                 else:
                     pts[i] = [r + t * 10.0 * c_a, t * 10.0 * s_a]
-            jitter_range = (0.0, 0.12)
+            jitter_range = (0.0, 0.0) if rng.random() < 0.25 else (0.0, 0.12)
         else:  # Parabolic curve + straight line (same-sign or opposite-sign)
             curvature = float(rng.uniform(0.06, 0.22)) * sign
             slope_sign = sign if mode < 0.75 else -sign
@@ -118,15 +118,16 @@ def generate_contour_sample(
                     pts[i] = [x, slope * x]
             add_chamfer = bool(rng.random() < 0.30)
     elif label == 3:  # InflectionAnchor: cubic t^3 or S-curve sine transition
-        if mode < 0.55:
-            t = t_vals * float(rng.uniform(0.24, 0.38))
-            pts = np.stack([t * float(rng.uniform(18.0, 30.0)), sign * float(rng.uniform(6.0, 14.0)) * (t**3)], axis=1)
-            jitter_range = (0.0, 0.12)
+        if mode < 0.60:
+            t = t_vals * float(rng.uniform(0.15, 0.38))
+            pts = np.stack([t * float(rng.uniform(16.0, 32.0)), sign * float(rng.uniform(6.0, 15.0)) * (t**3)], axis=1)
+            jitter_range = (0.0, 0.0) if rng.random() < 0.35 else (0.0, 0.12)
         else:
             amp = float(rng.uniform(0.18, 0.55)) * seg_len * sign
             freq = float(rng.uniform(0.18, 0.35))
             x = t_vals * seg_len
             pts = np.stack([x, amp * np.sin(freq * t_vals)], axis=1)
+            jitter_range = (0.0, 0.30)
     else:
         raise ValueError(f"Unsupported label {label}; expected 0..3")
 
@@ -141,11 +142,11 @@ def generate_corner_dataset(
     num_samples: int,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Generate synthetic (features[N, 36], labels[N]) dataset."""
-    from features.corner_features import extract_corner_features_36
+    """Generate synthetic (features[N, 48], labels[N]) dataset."""
+    from features.corner_features import extract_corner_features_48
 
     rng = np.random.default_rng(seed)
-    features = np.zeros((num_samples, 36), dtype=np.float32)
+    features = np.zeros((num_samples, 48), dtype=np.float32)
     labels = np.zeros((num_samples,), dtype=np.int64)
     for i in range(num_samples):
         lbl = i % 4
@@ -157,7 +158,7 @@ def generate_corner_dataset(
                 "edge_transition_width": float(rng.uniform(0.05, 0.75)),
                 "structure_tensor_eig_ratio": float(rng.uniform(0.1, 0.95)),
             }
-        features[i] = extract_corner_features_36(
+        features[i] = extract_corner_features_48(
             sample.points, sample.vertex_idx, closed=sample.closed, local_image_stats=local_stats
         )
         labels[i] = lbl

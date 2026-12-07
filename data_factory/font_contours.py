@@ -149,13 +149,13 @@ def extract_font_corner_samples(
     samples: list[ContourSample] = []
     chars = rng.choice(_GLYPHS, size=min(10, len(_GLYPHS)), replace=False)
     for ch in chars:
-        px_size = float(rng.uniform(14.0, 96.0))
+        px_size = float(rng.uniform(8.0, 48.0))
         try:
             contours = _extract_analytical_glyph(font_path, str(ch), px_size)
         except Exception:
             continue
         for pts, labels in contours:
-            if len(pts) < 12:
+            if len(pts) < 17:
                 continue
             for cls in (1, 2, 3, 0):
                 idxs = np.where(labels == cls)[0]
