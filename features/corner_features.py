@@ -1,66 +1,117 @@
-"""Canonical 36-feature Corner MLP schema and NumPy extractor."""
+"""Canonical 36-feature Corner MLP schema and NumPy extractor matching Rust kurva-poly."""
 
 from __future__ import annotations
 
+import math
 from typing import Mapping
 
 import numpy as np
 
-HOP_WINDOWS = (1, 2, 3, 4, 6)
+from features.corner_oklab import extract_oklab_cues, sanitize_f32
+
+_EPS_LEN = 1.0e-6
 
 CORNER_FEATURE_NAMES: tuple[str, ...] = (
-    "turn_angle_hop_1",
-    "turn_angle_hop_2",
-    "turn_angle_hop_3",
-    "turn_angle_hop_4",
-    "turn_angle_hop_6",
-    "abs_turn_angle_hop_1",
-    "abs_turn_angle_hop_2",
-    "abs_turn_angle_hop_3",
-    "abs_turn_angle_hop_4",
-    "abs_turn_angle_hop_6",
-    "chord_straightness_hop_1",
-    "chord_straightness_hop_2",
-    "chord_straightness_hop_3",
-    "chord_straightness_hop_4",
-    "chord_straightness_hop_6",
-    "log_arm_ratio_hop_1",
-    "log_arm_ratio_hop_2",
-    "log_arm_ratio_hop_3",
-    "log_arm_ratio_hop_4",
-    "norm_prev_arm_hop_1",
-    "norm_next_arm_hop_1",
-    "norm_prev_arm_hop_2",
-    "norm_next_arm_hop_2",
-    "lat_dev_hop_2",
-    "lat_dev_hop_4",
-    "signed_area_hop_2",
-    "signed_area_hop_4",
-    "lr_asymmetry_hop_4",
-    "aa_chamfer_len_ratio",
-    "aa_chamfer_angle_split",
-    "aa_chamfer_collinearity",
-    "aa_chamfer_step_score",
+    "theta_1hop_m2",
+    "theta_1hop_m1",
+    "theta_1hop_0",
+    "theta_1hop_p1",
+    "theta_1hop_p2",
+    "theta_2hop_m1",
+    "theta_2hop_0",
+    "theta_2hop_p1",
+    "theta_3hop_m1",
+    "theta_3hop_0",
+    "theta_3hop_p1",
+    "theta_4hop_0",
+    "theta_6hop_0",
+    "straight_2hop",
+    "straight_3hop_sym",
+    "straight_4hop",
+    "straight_6hop",
+    "log_arm_ratio_1hop",
+    "log_arm_ratio_2hop",
+    "log_arm_ratio_4hop",
+    "norm_arm_1hop",
+    "norm_arm_2hop",
+    "norm_arm_4hop",
+    "max_lat_dev_2hop",
+    "signed_area_2hop",
+    "max_lat_dev_4hop",
+    "signed_area_4hop",
+    "lat_asym_2hop",
+    "lat_asym_4hop",
+    "chamfer_ratio",
+    "bevel_theta_m1",
+    "bevel_theta_p1",
+    "bevel_sum",
     "oklab_grad_mag",
-    "oklab_edge_width",
-    "structure_tensor_coherence",
-    "structure_tensor_anisotropy",
+    "edge_transition_width",
+    "structure_tensor_eig_ratio",
 )
 
 assert len(CORNER_FEATURE_NAMES) == 36
 
 
-def _signed_angle(v1: np.ndarray, v2: np.ndarray) -> float:
-    cross = float(v1[0] * v2[1] - v1[1] * v2[0])
-    dot = float(v1[0] * v2[0] + v1[1] * v2[1])
-    return float(np.arctan2(cross, dot))
+def _seg_len(a: tuple[float, float], b: tuple[float, float]) -> float:
+    d = math.hypot(b[0] - a[0], b[1] - a[1])
+    return d if math.isfinite(d) else 0.0
 
 
-def _poly_arc_length(pts: np.ndarray) -> float:
-    if len(pts) < 2:
+def _signed_turn_vecs(ux: float, uy: float, vx: float, vy: float) -> float:
+    lu = math.hypot(ux, uy)
+    lv = math.hypot(vx, vy)
+    if lu <= 1.0e-9 or lv <= 1.0e-9 or not math.isfinite(lu) or not math.isfinite(lv):
         return 0.0
-    diffs = np.diff(pts, axis=0)
-    return float(np.sum(np.linalg.norm(diffs, axis=1)))
+    return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+
+def _signed_turn(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    return _signed_turn_vecs(b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1])
+
+
+def _poly_len(pts: list[tuple[float, float]]) -> float:
+    return sum(_seg_len(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+
+
+def _lateral_stats(pts: list[tuple[float, float]], sign: float) -> tuple[float, float]:
+    n = len(pts)
+    if n < 3:
+        return 0.0, 0.0
+    a, b = pts[0], pts[-1]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    chord = math.hypot(dx, dy)
+    if chord <= _EPS_LEN or not math.isfinite(chord):
+        return 0.0, 0.0
+    max_dev = 0.0
+    area2 = 0.0
+    for i in range(n):
+        px, py = pts[i][0] - a[0], pts[i][1] - a[1]
+        dev = abs(dx * py - dy * px) / chord
+        if dev > max_dev:
+            max_dev = dev
+        if i + 1 < n:
+            p1, p2 = pts[i], pts[i + 1]
+            area2 += (p1[0] - a[0]) * (p2[1] - a[1]) - (p2[0] - a[0]) * (p1[1] - a[1])
+    return (
+        min(max(max_dev / (chord + _EPS_LEN), 0.0), 1.0),
+        min(max(sign * area2 / (chord * chord + _EPS_LEN), -1.0), 1.0),
+    )
+
+
+def build_window_from_chain(
+    points: np.ndarray, vertex_idx: int, closed: bool = True
+) -> list[tuple[float, float]]:
+    """Build a 9-vertex neighborhood v[-4..=+4] centered at points[vertex_idx]."""
+    pts = np.asarray(points, dtype=np.float64)
+    n = len(pts)
+    if n == 0:
+        return [(0.0, 0.0)] * 9
+    win: list[tuple[float, float]] = []
+    for off in range(-4, 5):
+        target = (vertex_idx + off) % n if closed else max(0, min(n - 1, vertex_idx + off))
+        win.append((float(pts[target, 0]), float(pts[target, 1])))
+    return win
 
 
 def extract_corner_features_36(
@@ -68,113 +119,79 @@ def extract_corner_features_36(
     vertex_idx: int,
     closed: bool = True,
     local_image_stats: Mapping[str, float] | None = None,
+    oklab_planes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
-    """Extract the canonical 36-element Corner feature vector for a contour vertex."""
+    """Extract the canonical 36-element Corner feature vector matching Rust extract_corner_36."""
     pts = np.asarray(points, dtype=np.float64)
-    n = len(pts)
-    if n < 3:
+    if len(pts) < 3:
         raise ValueError("Contour must have at least 3 points")
+    v = build_window_from_chain(pts, vertex_idx, closed=closed)
 
-    def get_pt(offset: int) -> np.ndarray:
-        idx = vertex_idx + offset
-        if closed:
-            return pts[idx % n]
-        return pts[int(np.clip(idx, 0, n - 1))]
-
-    def get_slice(start_off: int, end_off: int) -> np.ndarray:
-        return np.stack([get_pt(o) for o in range(start_off, end_off + 1)], axis=0)
-
-    seg_lens = np.linalg.norm(
-        np.diff(np.vstack([pts, pts[:1]]) if closed else pts, axis=0), axis=1
-    )
-    median_seg = float(np.median(seg_lens)) if len(seg_lens) > 0 else 1.0
-    median_seg = max(median_seg, 1e-6)
-
-    p0 = get_pt(0)
-    turn_angles = []
-    abs_turns = []
-    straightness = []
-    log_arm_ratios = []
-
-    for hop in HOP_WINDOWS:
-        p_prev = get_pt(-hop)
-        p_next = get_pt(hop)
-        v_in = p0 - p_prev
-        v_out = p_next - p0
-        ang = _signed_angle(v_in, v_out)
-        turn_angles.append(ang)
-        abs_turns.append(abs(ang))
-
-        arc = _poly_arc_length(get_slice(-hop, hop))
-        chord = float(np.linalg.norm(p_next - p_prev))
-        straightness.append(chord / max(arc, 1e-6))
-
-        if hop <= 4:
-            l_in = float(np.linalg.norm(v_in))
-            l_out = float(np.linalg.norm(v_out))
-            log_arm_ratios.append(float(np.log((l_out + 1e-6) / (l_in + 1e-6))))
-
-    # Canonicalize sign so dominant turning direction is positive.
-    if abs(turn_angles[1]) > 1e-6 and turn_angles[1] < 0.0:
-        sign_flip = -1.0
-    elif turn_angles[0] < 0.0:
-        sign_flip = -1.0
-    else:
-        sign_flip = 1.0
-    turn_angles = [a * sign_flip for a in turn_angles]
-
-    norm_arms = []
-    for hop in (1, 2):
-        l_in = float(np.linalg.norm(p0 - get_pt(-hop)))
-        l_out = float(np.linalg.norm(get_pt(hop) - p0))
-        norm_arms.extend([l_in / median_seg, l_out / median_seg])
-
-    lat_devs = []
-    signed_areas = []
-    for hop in (2, 4):
-        p_prev = get_pt(-hop)
-        p_next = get_pt(hop)
-        chord_vec = p_next - p_prev
-        chord_len = max(float(np.linalg.norm(chord_vec)), 1e-6)
-        rel = p0 - p_prev
-        signed_area = float(chord_vec[0] * rel[1] - chord_vec[1] * rel[0]) * 0.5 * sign_flip
-        lat_dev = (2.0 * signed_area) / chord_len
-        lat_devs.append(lat_dev / median_seg)
-        signed_areas.append(signed_area / (median_seg * median_seg))
-
-    left_arc = _poly_arc_length(get_slice(-4, 0))
-    right_arc = _poly_arc_length(get_slice(0, 4))
-    lr_asym = (right_arc - left_arc) / max(right_arc + left_arc, 1e-6)
-
-    # Anti-aliasing chamfer signature at hop=1 around vertex.
-    p_m1, p_p1, p_m2, p_p2 = get_pt(-1), get_pt(1), get_pt(-2), get_pt(2)
-    l_m1 = float(np.linalg.norm(p0 - p_m1))
-    l_p1 = float(np.linalg.norm(p_p1 - p0))
-    chamfer_len_ratio = min(l_m1, l_p1) / median_seg
-    ang_m1 = abs(_signed_angle(p_m1 - p_m2, p0 - p_m1))
-    ang_p1 = abs(_signed_angle(p0 - p_m1, p_p1 - p0))
-    chamfer_angle_split = min(ang_m1, ang_p1) / max(ang_m1 + ang_p1, 1e-6)
-    collinearity = float(np.linalg.norm(p_p1 - p_m1)) / max(l_m1 + l_p1, 1e-6)
-    step_score = float(np.exp(-abs(l_m1 - l_p1) / median_seg)) * (1.0 - collinearity)
-
-    stats = local_image_stats or {}
-    img_feats = [
-        float(stats.get("oklab_grad_mag", 0.5)),
-        float(stats.get("oklab_edge_width", 1.2)),
-        float(stats.get("structure_tensor_coherence", 0.8)),
-        float(stats.get("structure_tensor_anisotropy", 0.7)),
+    t_raw = [
+        _signed_turn(v[1], v[2], v[3]),
+        _signed_turn(v[2], v[3], v[4]),
+        _signed_turn(v[3], v[4], v[5]),
+        _signed_turn(v[4], v[5], v[6]),
+        _signed_turn(v[5], v[6], v[7]),
+        _signed_turn(v[0], v[2], v[4]),
+        _signed_turn(v[2], v[4], v[6]),
+        _signed_turn(v[4], v[6], v[8]),
+        _signed_turn(v[0], v[3], v[6]),
+        _signed_turn(v[1], v[4], v[7]),
+        _signed_turn(v[2], v[5], v[8]),
+        _signed_turn(v[0], v[4], v[8]),
+        _signed_turn_vecs(v[3][0] - v[0][0], v[3][1] - v[0][1], v[8][0] - v[5][0], v[8][1] - v[5][1]),
     ]
+    ref_t = next((t for t in (t_raw[2], t_raw[6], t_raw[9], t_raw[1]) if abs(t) > 1.0e-6), 1.0)
+    sign = 1.0 if ref_t >= 0.0 else -1.0
 
-    vec = np.array(
-        turn_angles
-        + abs_turns
-        + straightness
-        + log_arm_ratios
-        + norm_arms
-        + lat_devs
-        + signed_areas
-        + [lr_asym, chamfer_len_ratio, chamfer_angle_split, collinearity, step_score]
-        + img_feats,
-        dtype=np.float32,
-    )
-    return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
+    feat = np.zeros(36, dtype=np.float32)
+    for i, t in enumerate(t_raw):
+        feat[i] = sanitize_f32((sign * t) / math.pi, -1.0, 1.0)
+
+    feat[13] = sanitize_f32(_seg_len(v[3], v[5]) / (_poly_len(v[3:6]) + _EPS_LEN), 0.0, 1.0)
+    s3_l = _seg_len(v[1], v[4]) / (_poly_len(v[1:5]) + _EPS_LEN)
+    s3_r = _seg_len(v[4], v[7]) / (_poly_len(v[4:8]) + _EPS_LEN)
+    feat[14] = sanitize_f32(0.5 * (s3_l + s3_r), 0.0, 1.0)
+    feat[15] = sanitize_f32(_seg_len(v[2], v[6]) / (_poly_len(v[2:7]) + _EPS_LEN), 0.0, 1.0)
+    feat[16] = sanitize_f32(_seg_len(v[1], v[7]) / (_poly_len(v[1:8]) + _EPS_LEN), 0.0, 1.0)
+
+    segs = [_seg_len(v[i], v[i + 1]) for i in range(8)]
+    sorted_segs = sorted(segs)
+    l_med = 0.5 * (sorted_segs[3] + sorted_segs[4])
+    l_in1, l_out1 = segs[3], segs[4]
+    l_in2, l_out2 = _seg_len(v[2], v[4]), _seg_len(v[4], v[6])
+    l_in4, l_out4 = _seg_len(v[0], v[4]), _seg_len(v[4], v[8])
+    feat[17] = sanitize_f32(math.tanh(math.log((l_in1 + _EPS_LEN) / (l_out1 + _EPS_LEN))), -1.0, 1.0)
+    feat[18] = sanitize_f32(math.tanh(math.log((l_in2 + _EPS_LEN) / (l_out2 + _EPS_LEN))), -1.0, 1.0)
+    feat[19] = sanitize_f32(math.tanh(math.log((l_in4 + _EPS_LEN) / (l_out4 + _EPS_LEN))), -1.0, 1.0)
+    feat[20] = sanitize_f32((0.5 * (l_in1 + l_out1)) / (l_med + _EPS_LEN) * 0.25, 0.0, 1.0)
+    feat[21] = sanitize_f32((0.5 * (l_in2 + l_out2)) / (2.0 * l_med + _EPS_LEN) * 0.25, 0.0, 1.0)
+    feat[22] = sanitize_f32((0.5 * (l_in4 + l_out4)) / (4.0 * l_med + _EPS_LEN) * 0.25, 0.0, 1.0)
+
+    dev2, area2 = _lateral_stats(v[2:7], sign)
+    dev4, area4 = _lateral_stats(v, sign)
+    feat[23] = sanitize_f32(dev2, 0.0, 1.0)
+    feat[24] = sanitize_f32(area2, -1.0, 1.0)
+    feat[25] = sanitize_f32(dev4, 0.0, 1.0)
+    feat[26] = sanitize_f32(area4, -1.0, 1.0)
+
+    dl2, _ = _lateral_stats([v[2], v[3], v[6]], sign)
+    dr2, _ = _lateral_stats([v[2], v[5], v[6]], sign)
+    feat[27] = sanitize_f32((dl2 - dr2) / (dl2 + dr2 + _EPS_LEN), -1.0, 1.0)
+    dl4, _ = _lateral_stats([v[0], v[1], v[2], v[3], v[8]], sign)
+    dr4, _ = _lateral_stats([v[0], v[5], v[6], v[7], v[8]], sign)
+    feat[28] = sanitize_f32((dl4 - dr4) / (dl4 + dr4 + _EPS_LEN), -1.0, 1.0)
+
+    feat[29] = sanitize_f32((l_in1 + l_out1) / (segs[2] + segs[5] + _EPS_LEN) * 0.5, 0.0, 1.0)
+    feat[30] = sanitize_f32(abs(t_raw[1]) / math.pi, 0.0, 1.0)
+    feat[31] = sanitize_f32(abs(t_raw[3]) / math.pi, 0.0, 1.0)
+    feat[32] = np.float32(0.5) * (feat[30] + feat[31])
+
+    if oklab_planes is not None:
+        feat[33], feat[34], feat[35] = extract_oklab_cues(v[4][0], v[4][1], oklab_planes)
+    elif local_image_stats is not None:
+        feat[33] = sanitize_f32(float(local_image_stats.get("oklab_grad_mag", 0.0)), 0.0, 1.0)
+        feat[34] = sanitize_f32(float(local_image_stats.get("edge_transition_width", 0.0)), 0.0, 1.0)
+        feat[35] = sanitize_f32(float(local_image_stats.get("structure_tensor_eig_ratio", 0.0)), 0.0, 1.0)
+    return feat

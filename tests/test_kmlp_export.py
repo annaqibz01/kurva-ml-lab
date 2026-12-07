@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import struct
+import subprocess
 
 import numpy as np
+import pytest
 import torch
 
 from export.kmlp_exporter import (
@@ -27,7 +30,8 @@ def test_fnv1a_schema_hash_deterministic() -> None:
     h3 = compute_feature_schema_hash(PROFILE_FEATURE_NAMES)
     assert h1 == h2
     assert h1 != h3
-    assert 0 < h1 < (1 << 64)
+    assert h1 == 0xFBCAAD2C747720E3
+    assert h3 == 0x47191A7F8523AA7A
 
 
 def test_kmlp_header_and_64_byte_alignment(tmp_path: Path) -> None:
@@ -68,7 +72,7 @@ def test_corner_and_profile_roundtrip_and_sizes(tmp_path: Path) -> None:
         temperature=0.95,
     )
     c_size = c_path.stat().st_size
-    assert 220_000 <= c_size <= 240_000
+    assert c_size == 230_400
 
     x_c = torch.randn(8, 36)
     with torch.no_grad():
@@ -86,10 +90,60 @@ def test_corner_and_profile_roundtrip_and_sizes(tmp_path: Path) -> None:
         temperature=1.10,
     )
     p_size = p_path.stat().st_size
-    assert 1_700_000 <= p_size <= 1_850_000
+    assert p_size == 1_762_560
 
     x_p = torch.randn(4, 64)
     with torch.no_grad():
         yp_torch = profile(x_p).numpy()
     yp_bin = run_kmlp_inference(read_kmlp_v1(p_path), x_p.numpy())
     assert float(np.max(np.abs(yp_torch - yp_bin))) < 1e-4
+
+
+def test_rust_kmlp_loader_compatibility(tmp_path: Path) -> None:
+    kurva_repo = Path("D:/project/kurva")
+    if not kurva_repo.exists():
+        pytest.skip("Reference kurva Rust repository not found")
+
+    corner = build_corner_mlp(dropout=0.0, qat_enabled=True)
+    corner.eval()
+    c_path = export_kmlp_v1(
+        path=tmp_path / "corner_mlp.bin",
+        model_kind=MODEL_KIND_CORNER,
+        feature_schema_hash=compute_feature_schema_hash(CORNER_FEATURE_NAMES),
+        layers=corner.export_quantized_layers(),
+        temperature=1.0,
+    )
+
+    profile = build_profile_mlp(dropout=0.0, qat_enabled=True)
+    profile.eval()
+    p_path = export_kmlp_v1(
+        path=tmp_path / "profile_mlp.bin",
+        model_kind=MODEL_KIND_PROFILE,
+        feature_schema_hash=compute_feature_schema_hash(PROFILE_FEATURE_NAMES),
+        layers=profile.export_quantized_layers(),
+        temperature=1.0,
+    )
+
+    env = os.environ.copy()
+    env["KURVA_CORNER_MLP_PATH"] = str(c_path)
+    env["KURVA_PROFILE_MLP_PATH"] = str(p_path)
+    proc = subprocess.run(
+        [
+            "cargo",
+            "test",
+            "--quiet",
+            "-p",
+            "kurva-poly",
+            "-p",
+            "kurva-color",
+            "--",
+            "--skip",
+            "validation_accuracy_meets_threshold",
+        ],
+        cwd=str(kurva_repo),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Rust kmlp_loader failed:\n{proc.stdout}\n{proc.stderr}"
