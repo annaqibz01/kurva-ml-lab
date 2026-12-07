@@ -30,7 +30,7 @@ def test_fnv1a_schema_hash_deterministic() -> None:
     h3 = compute_feature_schema_hash(PROFILE_FEATURE_NAMES)
     assert h1 == h2
     assert h1 != h3
-    assert h1 == 0xFBCAAD2C747720E3
+    assert h1 == 0x850FD42A4B6B8373
     assert h3 == 0x47191A7F8523AA7A
 
 
@@ -72,9 +72,9 @@ def test_corner_and_profile_roundtrip_and_sizes(tmp_path: Path) -> None:
         temperature=0.95,
     )
     c_size = c_path.stat().st_size
-    assert c_size == 230_400
+    assert c_size == 259_968
 
-    x_c = torch.randn(8, 36)
+    x_c = torch.randn(8, 48)
     with torch.no_grad():
         y_torch = corner(x_c).numpy()
     y_bin = run_kmlp_inference(read_kmlp_v1(c_path), x_c.numpy())

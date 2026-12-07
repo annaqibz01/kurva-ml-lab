@@ -68,25 +68,41 @@ def run_two_stage_qat(
     checkpoint_path: Path,
     device: torch.device,
     name: str = "Model",
+    fp32_epochs: int | None = None,
+    qat_epochs: int | None = None,
+    weight_decay: float = 1e-4,
+    warmup_epochs: int = 0,
+    qat_lr: float | None = None,
 ) -> StageMetrics:
-    """Run Stage A (65% FP32 warmup) then Stage B (35% INT8 QAT at 0.2x LR)."""
-    stage_a_epochs = max(1, int(round(epochs * 0.65)))
-    stage_b_epochs = max(1, epochs - stage_a_epochs)
+    """Run Stage A (FP32 warmup) then Stage B (INT8 QAT)."""
+    stage_a_epochs = fp32_epochs if fp32_epochs is not None else max(1, int(round(epochs * 0.65)))
+    stage_b_epochs = qat_epochs if qat_epochs is not None else max(1, epochs - stage_a_epochs)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Stage A: FP32 Warmup
     if hasattr(model, "set_qat_enabled"):
         model.set_qat_enabled(False)
-    opt_a = build_decoupled_adamw(model, lr=lr, weight_decay=1e-4)
-    sched_a = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a, T_max=stage_a_epochs)
+    opt_a = build_decoupled_adamw(model, lr=lr, weight_decay=weight_decay)
+    if warmup_epochs > 0 and stage_a_epochs > warmup_epochs:
+        warm = torch.optim.lr_scheduler.LinearLR(
+            opt_a, start_factor=1.0 / warmup_epochs, total_iters=warmup_epochs
+        )
+        cos = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt_a, T_max=stage_a_epochs - warmup_epochs
+        )
+        sched_a = torch.optim.lr_scheduler.SequentialLR(
+            opt_a, schedulers=[warm, cos], milestones=[warmup_epochs]
+        )
+    else:
+        sched_a = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a, T_max=stage_a_epochs)
 
     best_fp32_acc = -1.0
     for ep in range(stage_a_epochs):
         model.train()
         total_loss = 0.0
         for batch in train_loader:
-            bx = batch[0].to(device)
-            targets = tuple(t.to(device) for t in batch[1:])
+            bx = batch[0].to(device, non_blocking=True)
+            targets = tuple(t.to(device, non_blocking=True) for t in batch[1:])
             opt_a.zero_grad(set_to_none=True)
             loss = loss_fn(model(bx), targets)
             loss.backward()
@@ -96,17 +112,18 @@ def run_two_stage_qat(
 
         model.eval()
         with torch.no_grad():
-            val_out = model(val_x.to(device)).cpu()
+            val_out = model(val_x.to(device, non_blocking=True)).detach().cpu()
         acc = eval_acc_fn(val_out, val_targets)
         best_fp32_acc = max(best_fp32_acc, acc)
         if (ep + 1) % max(1, stage_a_epochs // 4) == 0 or ep == stage_a_epochs - 1:
             avg_l = total_loss / max(1, len(train_loader))
-            print(f"[{name} Stage A FP32 {ep + 1}/{stage_a_epochs}] loss={avg_l:.4f} val_acc={acc:.4f}")
+            print(f"[{name} Stage A FP32 {ep + 1}/{stage_a_epochs}] loss={avg_l:.4f} val_acc={acc:.4f}", flush=True)
 
-    # Stage B: Per-Channel INT8 QAT Fine-Tuning at 0.2x LR
+    # Stage B: Per-Channel INT8 QAT Fine-Tuning
     if hasattr(model, "set_qat_enabled"):
         model.set_qat_enabled(True)
-    opt_b = build_decoupled_adamw(model, lr=lr * 0.2, weight_decay=1e-4)
+    stage_b_lr = qat_lr if qat_lr is not None else lr * 0.2
+    opt_b = build_decoupled_adamw(model, lr=stage_b_lr, weight_decay=weight_decay)
     sched_b = torch.optim.lr_scheduler.CosineAnnealingLR(opt_b, T_max=stage_b_epochs)
 
     best_qat_acc = -1.0
@@ -114,8 +131,8 @@ def run_two_stage_qat(
         model.train()
         total_loss = 0.0
         for batch in train_loader:
-            bx = batch[0].to(device)
-            targets = tuple(t.to(device) for t in batch[1:])
+            bx = batch[0].to(device, non_blocking=True)
+            targets = tuple(t.to(device, non_blocking=True) for t in batch[1:])
             opt_b.zero_grad(set_to_none=True)
             loss = loss_fn(model(bx), targets)
             loss.backward()
@@ -125,14 +142,14 @@ def run_two_stage_qat(
 
         model.eval()
         with torch.no_grad():
-            val_out = model(val_x.to(device)).cpu()
+            val_out = model(val_x.to(device, non_blocking=True)).detach().cpu()
         acc = eval_acc_fn(val_out, val_targets)
         if acc >= best_qat_acc:
             best_qat_acc = acc
             torch.save(model.state_dict(), checkpoint_path)
         if (ep + 1) % max(1, stage_b_epochs // 3) == 0 or ep == stage_b_epochs - 1:
             avg_l = total_loss / max(1, len(train_loader))
-            print(f"[{name} Stage B QAT  {ep + 1}/{stage_b_epochs}] loss={avg_l:.4f} val_acc={acc:.4f}")
+            print(f"[{name} Stage B QAT  {ep + 1}/{stage_b_epochs}] loss={avg_l:.4f} val_acc={acc:.4f}", flush=True)
 
     model.load_state_dict(torch.load(checkpoint_path, map_location=device, weights_only=True))
     dead = count_dead_channels(model, val_x.to(device))

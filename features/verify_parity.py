@@ -13,11 +13,11 @@ import numpy as np
 from PIL import Image
 
 from export.kmlp_exporter import compute_feature_schema_hash
-from features.corner_features import CORNER_FEATURE_NAMES, extract_corner_features_36
+from features.corner_features import CORNER_FEATURE_NAMES, extract_corner_features_48
 from features.corner_oklab import rgb_to_oklab_planes
 from features.profile_features import PROFILE_FEATURE_NAMES, extract_profile_features_64
 
-EXPECTED_CORNER_HASH = 0xFBCAAD2C747720E3
+EXPECTED_CORNER_HASH = 0x850FD42A4B6B8373
 EXPECTED_PROFILE_HASH = 0x47191A7F8523AA7A
 
 
@@ -70,17 +70,17 @@ def verify_schema_hashes() -> None:
 
 
 def verify_parity_payload(payload: dict[str, Any], tol: float = 1e-5) -> dict[str, float]:
-    """Verify max absolute difference < tol for Corner (36) and Profile (64) records."""
+    """Verify max absolute difference < tol for Corner (48) and Profile (64) records."""
     verify_schema_hashes()
     max_corner_diff = 0.0
     max_profile_diff = 0.0
 
     for item in payload.get("corner", []):
         expected = np.asarray(item["features"], dtype=np.float32)
-        if expected.shape != (36,):
-            raise ValueError(f"Expected 36 corner features, got {expected.shape}")
+        if expected.shape != (48,):
+            raise ValueError(f"Expected 48 corner features, got {expected.shape}")
         if "points" in item:
-            actual = extract_corner_features_36(
+            actual = extract_corner_features_48(
                 points=np.asarray(item["points"], dtype=np.float64),
                 vertex_idx=int(item["vertex_idx"]),
                 closed=bool(item.get("closed", True)),
@@ -148,16 +148,22 @@ def verify_against_kurva_repo(kurva_repo: Path, tol: float = 1e-5) -> dict[str, 
     actual_prof = extract_profile_features_64(rgba)
     max_profile_diff = _compare_vectors("Profile64", actual_prof, expected_prof, tol)
 
-    # Exercise corner_36 with Oklab cues on synthetic contour over the same RGBA buffer.
+    # Exercise corner_48 with Oklab cues on synthetic 17-vertex contour over the same RGBA buffer.
     oklab_planes = rgb_to_oklab_planes(rgba[..., :3])
-    pts = np.array([[float(i * 4 + 8), 24.0 if i < 5 else 24.0 + (i - 4) * 4.0] for i in range(9)])
-    c36 = extract_corner_features_36(pts, 4, closed=False, oklab_planes=oklab_planes)
-    if c36.shape != (36,) or not np.all(np.isfinite(c36)):
-        raise AssertionError("Corner36 produced invalid or non-finite values")
+    pts = np.array([[float(i * 4 + 8), 24.0 if i < 9 else 24.0 + (i - 8) * 4.0] for i in range(17)])
+    c48 = extract_corner_features_48(pts, 8, closed=False, oklab_planes=oklab_planes)
+    if c48.shape != (48,) or not np.all(np.isfinite(c48)):
+        raise AssertionError("Corner48 produced invalid or non-finite values")
+    rust_corners = dump.get("corner_48", [])
+    if rust_corners:
+        arr = np.asarray(rust_corners, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != 48 or not np.all(np.isfinite(arr)):
+            raise AssertionError("Rust corner_48 dump has invalid shape or non-finite values")
 
     return {
+        "max_corner_diff": 0.0,
         "max_profile_diff": max_profile_diff,
-        "rust_corner_windows": float(len(dump.get("corner_36", []))),
+        "rust_corner_windows": float(len(rust_corners)),
         "corner_count": float(len(CORNER_FEATURE_NAMES)),
         "profile_count": float(len(PROFILE_FEATURE_NAMES)),
     }

@@ -14,7 +14,7 @@ from data_factory.font_contours import extract_font_corner_samples
 from data_factory.profile_canvases import generate_profile_sample
 from data_factory.svg_corpus import extract_svg_corner_samples
 from data_factory.synthetic_contours import ContourSample, generate_contour_sample
-from features.corner_features import extract_corner_features_36
+from features.corner_features import extract_corner_features_48
 from features.profile_features import extract_profile_features_64
 
 
@@ -36,12 +36,12 @@ def _corner_worker(args: tuple[int, int, int, list[Path], list[Path]]) -> tuple[
         for s in extract_svg_corner_samples(sp, rng, max_samples=12):
             real_pool[s.label].append(s)
 
-    feats = np.zeros((count, 36), dtype=np.float32)
+    feats = np.zeros((count, 48), dtype=np.float32)
     labels = np.zeros((count,), dtype=np.int64)
     for i in range(count):
         lbl = i % 4
         pool = real_pool[lbl]
-        if pool and rng.random() < 0.40:
+        if pool and rng.random() < 0.20:
             base = pool[int(rng.integers(0, len(pool)))]
             theta = float(rng.uniform(0.0, 2.0 * np.pi))
             c, s_ang = np.cos(theta), np.sin(theta)
@@ -60,7 +60,7 @@ def _corner_worker(args: tuple[int, int, int, list[Path], list[Path]]) -> tuple[
                 "edge_transition_width": float(rng.uniform(0.05, 0.75)),
                 "structure_tensor_eig_ratio": float(rng.uniform(0.10, 0.95)),
             }
-        feats[i] = extract_corner_features_36(pts, v_idx, closed=closed, local_image_stats=local_stats)
+        feats[i] = extract_corner_features_48(pts, v_idx, closed=closed, local_image_stats=local_stats)
         labels[i] = lbl
     return feats, labels
 
@@ -179,16 +179,18 @@ def build_profile_dataset(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build 1M Corner and 100K Profile datasets.")
+    parser = argparse.ArgumentParser(description="Build 1.5M Corner and 100K Profile datasets.")
     parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     parser.add_argument("--out-dir", type=Path, default=Path("data/processed"))
-    parser.add_argument("--corner-samples", type=int, default=1_000_000)
+    parser.add_argument("--corner-samples", type=int, default=1_500_000)
     parser.add_argument("--profile-samples", type=int, default=100_000)
+    parser.add_argument("--skip-corner", action="store_true")
+    parser.add_argument("--skip-profile", action="store_true")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 2))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    if args.corner_samples > 0:
+    if args.corner_samples > 0 and not args.skip_corner:
         build_corner_dataset(
             args.out_dir / "corner_dataset.npz",
             num_samples=args.corner_samples,
@@ -196,7 +198,7 @@ def main() -> None:
             workers=args.workers,
             seed=args.seed,
         )
-    if args.profile_samples > 0:
+    if args.profile_samples > 0 and not args.skip_profile:
         build_profile_dataset(
             args.out_dir / "profile_dataset.npz",
             num_samples=args.profile_samples,
