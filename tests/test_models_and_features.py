@@ -14,8 +14,14 @@ from data_factory.degradations import (
     synthesize_matte_alpha_halo,
 )
 from data_factory.synthetic_contours import generate_corner_dataset
-from export.kmlp_exporter import export_kmlp_v1, read_kmlp_v1, run_kmlp_inference
-from features.corner_features import CORNER_FEATURE_NAMES
+from export.kmlp_exporter import (
+    compute_feature_schema_hash,
+    export_kmlp_v1,
+    read_kmlp_v1,
+    run_kmlp_inference,
+)
+from features.corner_features import CORNER_FEATURE_NAMES, extract_corner_features_36
+from features.corner_oklab import rgb_to_oklab_planes
 from features.profile_features import PROFILE_FEATURE_NAMES, extract_profile_features_64
 from features.verify_parity import verify_parity_payload
 from models.qat_mlp import ResidualQatMlp
@@ -58,6 +64,16 @@ def test_corner_and_profile_features_finite() -> None:
     prof = extract_profile_features_64(rgba)
     assert prof.shape == (64,)
     assert np.all(np.isfinite(prof))
+
+    assert compute_feature_schema_hash(CORNER_FEATURE_NAMES) == 0xFBCAAD2C747720E3
+    assert compute_feature_schema_hash(PROFILE_FEATURE_NAMES) == 0x47191A7F8523AA7A
+
+    pts = np.array([[float(i), 0.0 if i <= 4 else float(i - 4)] for i in range(9)], dtype=np.float64)
+    oklab = rgb_to_oklab_planes(rgba[..., :3])
+    c_fwd = extract_corner_features_36(pts, 4, closed=False, oklab_planes=oklab)
+    c_rev = extract_corner_features_36(pts[::-1], 4, closed=False, oklab_planes=oklab)
+    assert c_fwd.shape == (36,) and np.all(np.isfinite(c_fwd))
+    assert c_rev.shape == (36,) and np.all(np.isfinite(c_rev))
 
 
 def test_parity_verifier_tolerance() -> None:

@@ -49,11 +49,12 @@ class KmlpArtifact:
 
 
 def compute_feature_schema_hash(feature_names: Sequence[str]) -> int:
-    """Compute deterministic 64-bit FNV-1a hash over newline-joined feature names."""
+    """Compute deterministic 64-bit FNV-1a hash over newline-terminated feature names."""
     h = _FNV1A_OFFSET_BASIS
-    payload = "\n".join(feature_names).encode("utf-8")
-    for byte in payload:
-        h = ((h ^ byte) * _FNV1A_PRIME) & _U64_MASK
+    for name in feature_names:
+        for byte in name.encode("utf-8"):
+            h = ((h ^ byte) * _FNV1A_PRIME) & _U64_MASK
+        h = ((h ^ 0x0A) * _FNV1A_PRIME) & _U64_MASK
     return h
 
 
@@ -109,7 +110,9 @@ def export_kmlp_v1(
         if scales_f32.shape != (out_dim,) or biases_f32.shape != (out_dim,):
             raise ValueError(f"Expected scale/bias shape ({out_dim},), got {scales_f32.shape}")
         buf.extend(scales_f32.tobytes())
+        _pad_to_64(buf)
         buf.extend(biases_f32.tobytes())
+        _pad_to_64(buf)
         buf.extend(weights_arr.tobytes())
         _pad_to_64(buf)
 
@@ -146,9 +149,9 @@ def read_kmlp_v1(path: str | Path) -> KmlpArtifact:
         weights_bytes = out_dim * in_dim
 
         scales = np.frombuffer(data, dtype="<f4", count=out_dim, offset=offset).copy()
-        offset += scales_bytes
+        offset = _align_64(offset + scales_bytes)
         biases = np.frombuffer(data, dtype="<f4", count=out_dim, offset=offset).copy()
-        offset += biases_bytes
+        offset = _align_64(offset + biases_bytes)
         weights_i8 = np.frombuffer(
             data, dtype=np.int8, count=weights_bytes, offset=offset
         ).reshape(out_dim, in_dim).copy()
