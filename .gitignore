@@ -1,0 +1,12 @@
+.venv/
+data/
+checkpoints/
+artifacts/
+!artifacts/.gitkeep
+*.pt
+*.pth
+*.onnx
+*.bin
+__pycache__/
+.pytest_cache/
+.mypy_cache/
