@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: annaqibz01/kurva-python-lab
+          path: ../kurva-python-lab
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install -e ../kurva-python-lab
+          python -m pip install --no-deps -e .
+          python -m pip install pytest ruff pydantic zstandard numpy
+      - name: Run ruff
+        run: ruff check .
+      - name: Run pytest
+        run: pytest -q

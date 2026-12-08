@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kurva-ml-lab"
+version = "0.1.0"
+description = "Synthetic SVG engine, Colab WebDataset shard builder, MobileNetV4-BiFPN training, and ONNX INT8 QDQ export for Kurva v3.1."
+requires-python = ">=3.11"
+dependencies = [
+    "kurva-core>=0.1.0",
+    "torch>=2.3",
+    "timm>=1.0",
+    "kornia>=0.7.2",
+    "webdataset>=0.2.86",
+    "zstandard>=0.22",
+    "onnx>=1.16",
+    "onnxruntime>=1.18",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+include = ["data_engine*", "models*", "export*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
