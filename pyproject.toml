@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kurva-ml-lab"
 version = "0.1.0"
-description = "Synthetic SVG engine, Colab WebDataset shard builder, MobileNetV4-BiFPN training, and ONNX INT8 QDQ export for Kurva v3.1."
+description = "Synthetic SVG engine, Colab WebDataset shard builder, MobileNetV4-BiFPN training, and ONNX export for Kurva v3.1."
 requires-python = ">=3.11"
 dependencies = [
     "kurva-core>=0.1.0",
@@ -16,13 +16,15 @@ dependencies = [
     "zstandard>=0.22",
     "onnx>=1.16",
     "onnxruntime>=1.18",
+    "resvg-py>=0.4",
+    "pillow>=10.0",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "ruff>=0.4"]
+dev = ["pytest>=8.0", "ruff>=0.4", "nbformat>=5.10"]
 
 [tool.setuptools.packages.find]
-include = ["data_engine*", "models*", "export*"]
+include = ["data_engine*", "models*", "export*", "kurva_ml_lab*"]
 
 [tool.ruff]
 line-length = 100

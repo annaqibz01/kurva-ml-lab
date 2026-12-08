@@ -35,6 +35,7 @@ class BackboneConfig(BaseModel):
     bifpn_repeats: int = Field(default=2, ge=1)
     use_film_conditioning: bool = True
     film_context_dim: int = Field(default=16, gt=0)
+    pretrained: bool = False
     qdq_enabled: bool = True
     high_precision_heads: tuple[str, ...] = DEFAULT_HIGH_PRECISION_HEADS
 
