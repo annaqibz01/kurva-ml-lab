@@ -7,12 +7,14 @@ from pathlib import Path
 
 import nbformat
 import torch
+import webdataset as wds
 
 import models.trainer as trainer_mod
 from data_engine.shard_builder import build_webdataset_shards
 from models.ddp_utils import DistributedContext, partition_shards
 from models.trainer import build_arg_parser, train_kurva_perception
 from scripts.build_kaggle_notebooks import build_all_notebooks
+from scripts.kaggle_shard_repack import repack_shard_dir
 
 
 def test_kaggle_notebooks_valid_nbformat_and_ast(tmp_path: Path) -> None:
@@ -166,3 +168,28 @@ def test_multirank_shard_partition_and_rank0_only_artifacts(
     assert Path(str(res_r0["manifest_path"])).exists()
     assert set(observed_shards[0]).isdisjoint(set(observed_shards[1]))
     assert len(observed_shards[0]) == 2 and len(observed_shards[1]) == 2
+
+
+def test_repack_extracted_shard_dir_for_webdataset(tmp_path: Path, monkeypatch) -> None:
+    shard_dir = tmp_path / "extracted" / "shard-000000"
+    shard_dir.mkdir(parents=True)
+    expected = {
+        "00000000": {"svg": b"<svg/>", "png": b"PNG0", "gt.zst": b"ZST0", "json": b"{}"},
+        "00000001": {"svg": b"<svg/>", "png": b"PNG1", "gt.zst": b"ZST1", "json": b"{}"},
+    }
+    for key, exts in expected.items():
+        for ext, payload in exts.items():
+            (shard_dir / f"{key}.{ext}").write_bytes(payload)
+
+    cache_dir = tmp_path / "cache"
+    tar_path = repack_shard_dir(shard_dir, cache_dir)
+    assert tar_path == cache_dir / "shard-000000.tar"
+    assert tar_path.exists()
+
+    monkeypatch.chdir(cache_dir)
+    samples = list(wds.WebDataset(tar_path.name, shardshuffle=False))
+    assert [s["__key__"] for s in samples] == ["00000000", "00000001"]
+    for sample in samples:
+        key = sample["__key__"]
+        for ext, payload in expected[key].items():
+            assert sample[ext] == payload

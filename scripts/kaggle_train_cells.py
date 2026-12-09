@@ -8,6 +8,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
+import time
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import torch
@@ -64,13 +67,57 @@ subprocess.run(
     check=True,
 )
 
+def _repack_shard_dir(pair: tuple[str, str]) -> str:
+    shard_dir_str, cache_dir_str = pair
+    shard_dir = Path(shard_dir_str)
+    cache_dir = Path(cache_dir_str)
+    target = cache_dir / f"{shard_dir.name}.tar"
+    if target.exists() and target.stat().st_size > 0:
+        return str(target)
+    tmp = cache_dir / f".{shard_dir.name}.tar.tmp"
+    files = sorted((f for f in shard_dir.iterdir() if f.is_file()), key=lambda p: p.name)
+    with tarfile.open(tmp, mode="w") as tar:
+        for file_path in files:
+            tar.add(file_path, arcname=file_path.name)
+    os.replace(tmp, target)
+    return str(target)
+
+
 discovered_shards = sorted(INPUT_ROOT.rglob("shard-*.tar"))
-assert discovered_shards, f"No shard-*.tar files found under {INPUT_ROOT}"
-for src in discovered_shards:
-    dst = CACHE_SHARDS / src.name
-    if not dst.exists():
-        os.symlink(src, dst)
-print(f"Staged {len(list(CACHE_SHARDS.glob('shard-*.tar')))} shard symlinks in {CACHE_SHARDS}")
+if discovered_shards:
+    for src in discovered_shards:
+        dst = CACHE_SHARDS / src.name
+        if not dst.exists():
+            os.symlink(src, dst)
+    print(f"Staged {len(list(CACHE_SHARDS.glob('shard-*.tar')))} shard symlinks in {CACHE_SHARDS}")
+else:
+    extracted_dirs = sorted(
+        (
+            p for p in INPUT_ROOT.rglob("shard-*")
+            if p.is_dir() and any(f.is_file() for f in p.iterdir())
+        ),
+        key=lambda p: p.name,
+    )
+    if not extracted_dirs:
+        subdirs = (
+            sorted(str(p) for p in INPUT_ROOT.iterdir() if p.is_dir())
+            if INPUT_ROOT.exists()
+            else []
+        )
+        raise AssertionError(
+            f"No shard-*.tar files or extracted shard-* directories found under {INPUT_ROOT}. "
+            f"Available subdirectories: {subdirs}"
+        )
+    t_repack = time.perf_counter()
+    tasks = [(str(d), str(CACHE_SHARDS)) for d in extracted_dirs]
+    workers = max(1, os.cpu_count() or 2)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        repacked = list(pool.map(_repack_shard_dir, tasks))
+    elapsed_repack = time.perf_counter() - t_repack
+    print(
+        f"Repacked {len(repacked)} extracted shard directories into {CACHE_SHARDS} "
+        f"in {elapsed_repack:.2f}s"
+    )
 
 prior_ckpts = sorted(INPUT_ROOT.rglob("ckpt_latest.pt"))
 if prior_ckpts:
