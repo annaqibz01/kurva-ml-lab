@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import gc
+import itertools
 import json
 import os
 import shutil
@@ -29,9 +31,16 @@ from models.losses import KurvaMultiTaskLoss
 from models.mobilenetv4_bifpn import KurvaPerceptionNet
 from models.trainer_io import (
     batch_to_tensors,
+    configure_line_buffered_stdout,
     load_ckpt_if_exists,
     log_telemetry,
     save_ckpt_atomic,
+)
+from models.wds_loader import (
+    DEFAULT_PREFETCH_FACTOR,
+    DEFAULT_SHUFFLE_BUFFER,
+    MAX_DATALOADER_WORKERS,
+    build_wds_dataloader,
 )
 
 
@@ -58,6 +67,7 @@ def stage_shards_to_nvme(drive_shard_dir: str | Path, local_cache_dir: str | Pat
 
 def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
     """Run DDP/single-GPU training or --smoke-test with atomic checkpoints & ONNX export."""
+    configure_line_buffered_stdout()
     t0 = time.perf_counter()
     ctx = setup_distributed()
     try:
@@ -72,19 +82,27 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
             )
         barrier(ctx)
 
-        if ctx.rank == 0:
-            stage_shards_to_nvme(shard_dir, cache_dir)
-        barrier(ctx)
-        shards = discover_shards(cache_dir)
+        shards = discover_shards(shard_dir) or discover_shards(cache_dir)
         if not shards:
             raise FileNotFoundError(f"No .wds or .tar shards found in {shard_dir}")
 
         rank_shards, split_samples = partition_shards(shards, ctx.rank, ctx.world_size)
-        samples = list(iter_webdataset_shards(rank_shards))
-        if split_samples:
-            samples = [s for i, s in enumerate(samples) if i % ctx.world_size == ctx.rank]
-        if not samples:
-            raise RuntimeError(f"Rank {ctx.rank} received 0 samples")
+        total_steps = 4 if args.smoke_test else args.max_steps
+        batch_size = min(4, args.batch_size) if args.smoke_test else args.batch_size
+        train_loader = build_wds_dataloader(
+            rank_shards,
+            batch_size=batch_size,
+            num_workers=min(max(0, args.num_workers), MAX_DATALOADER_WORKERS),
+            shuffle_buffer=min(max(1, args.shuffle_buffer), DEFAULT_SHUFFLE_BUFFER),
+            prefetch_factor=DEFAULT_PREFETCH_FACTOR,
+            pin_memory=True,
+            persistent_workers=False,
+            repeat=True,
+            rank=ctx.rank,
+            world_size=ctx.world_size,
+            split_samples=split_samples,
+        )
+        batch_iter = iter(train_loader)
 
         cfg = BackboneConfig(pretrained=args.pretrained)
         base_model = KurvaPerceptionNet(cfg).to(
@@ -100,16 +118,13 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
         degrader = HigherOrderDegrader().to(ctx.device)
 
         start_step = load_ckpt_if_exists(ckpt_dir, model, optimizer) if args.resume else 0
-        total_steps = 4 if args.smoke_test else args.max_steps
-        batch_size = min(4, args.batch_size) if args.smoke_test else args.batch_size
 
         step = start_step
         last_loss = 0.0
-        idx = 0
+        batch: list = []
         model.train()
         while step < total_steps:
-            batch = [samples[(idx + k) % len(samples)] for k in range(batch_size)]
-            idx += batch_size
+            batch = next(batch_iter)
             t_step = time.perf_counter()
             x, gt = batch_to_tensors(batch, degrader, ctx.device)
             optimizer.zero_grad(set_to_none=True)
@@ -132,12 +147,14 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
                     (batch_size * ctx.world_size) / dt,
                     time.perf_counter() - t0,
                     ctx.device,
+                    lr=float(optimizer.param_groups[0]["lr"]),
                 )
 
             if args.smoke_test and step == 2:
                 barrier(ctx)
                 if ctx.rank == 0:
                     save_ckpt_atomic(ckpt_dir, step, model, optimizer)
+                    gc.collect()
                 barrier(ctx)
                 reloaded = load_ckpt_if_exists(ckpt_dir, model, optimizer)
                 assert reloaded == 2, f"Expected reloaded step 2, got {reloaded}"
@@ -145,17 +162,23 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
                 barrier(ctx)
                 if ctx.rank == 0:
                     save_ckpt_atomic(ckpt_dir, step, model, optimizer)
+                    gc.collect()
                 barrier(ctx)
 
         model.eval()
+        val_batch = list(itertools.islice(iter_webdataset_shards(rank_shards[:1]), batch_size))
+        if not val_batch:
+            val_batch = batch
         with torch.no_grad():
-            vx, vgt = batch_to_tensors(samples[:batch_size], degrader, ctx.device)
+            vx, vgt = batch_to_tensors(val_batch, degrader, ctx.device)
             with torch.autocast(
                 device_type=ctx.device.type, dtype=ctx.amp_dtype, enabled=ctx.use_amp
             ):
                 vpred = model(vx)
             vloss, _ = criterion(vpred.float(), vgt)
         val_loss = all_reduce_mean(float(vloss.item()), ctx)
+        del vx, vgt, vpred, vloss, val_batch
+        gc.collect()
 
         barrier(ctx)
         onnx_path_str = ""
@@ -163,6 +186,7 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
         max_diff = 0.0
         if ctx.rank == 0:
             save_ckpt_atomic(ckpt_dir, step, model, optimizer)
+            gc.collect()
             onnx_path, manifest_path, max_diff = export_fp32_onnx(
                 unwrap_model(model),
                 export_dir,
@@ -197,8 +221,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-steps", type=int, default=1000)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--tile-size", type=int, default=128)
-    p.add_argument("--log-every", type=int, default=10)
-    p.add_argument("--ckpt-every", type=int, default=200)
+    p.add_argument("--log-every", type=int, default=25)
+    p.add_argument("--ckpt-every", type=int, default=500)
+    p.add_argument("--num-workers", type=int, default=MAX_DATALOADER_WORKERS)
+    p.add_argument("--shuffle-buffer", type=int, default=DEFAULT_SHUFFLE_BUFFER)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--pretrained", action="store_true")
@@ -207,10 +233,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_line_buffered_stdout()
     args = build_arg_parser().parse_args(argv)
     result = train_kurva_perception(args)
     if result.get("rank", 0) == 0:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2), flush=True)
     return 0
 
 

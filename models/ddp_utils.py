@@ -36,7 +36,10 @@ def setup_distributed() -> DistributedContext:
         if is_distributed:
             torch.cuda.set_device(local_rank)
             if not dist.is_initialized():
-                dist.init_process_group(backend="nccl")
+                dist.init_process_group(
+                    backend="nccl",
+                    device_id=torch.device(f"cuda:{local_rank}"),
+                )
             device = torch.device("cuda", local_rank)
         else:
             device = torch.device("cuda")
