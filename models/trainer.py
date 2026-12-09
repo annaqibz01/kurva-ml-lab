@@ -35,13 +35,18 @@ from models.trainer_io import (
 )
 
 
+def discover_shards(shard_dir: str | Path) -> list[Path]:
+    """Discover .wds and .tar WebDataset shards deterministically."""
+    root = Path(shard_dir)
+    return sorted(list(root.glob("shard-*.wds")) + list(root.glob("shard-*.tar")))
+
+
 def stage_shards_to_nvme(drive_shard_dir: str | Path, local_cache_dir: str | Path) -> list[Path]:
-    """Copy .tar shards sequentially to local NVMe only if missing or size differs."""
-    src_dir = Path(drive_shard_dir)
+    """Copy .wds/.tar shards sequentially to local NVMe only if missing or size differs."""
     dst_dir = Path(local_cache_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
     staged: list[Path] = []
-    for src in sorted(src_dir.glob("*.tar")):
+    for src in discover_shards(drive_shard_dir):
         dst = dst_dir / src.name
         if not dst.exists() or dst.stat().st_size != src.stat().st_size:
             tmp = dst_dir / f".{src.name}.tmp"
@@ -61,7 +66,7 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
         ckpt_dir = Path(args.ckpt_dir)
         export_dir = Path(args.export_dir)
 
-        if args.smoke_test and ctx.rank == 0 and not list(shard_dir.glob("*.tar")):
+        if args.smoke_test and ctx.rank == 0 and not discover_shards(shard_dir):
             build_webdataset_shards(
                 shard_dir, num_samples=16, samples_per_shard=16, size=args.tile_size
             )
@@ -70,9 +75,9 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
         if ctx.rank == 0:
             stage_shards_to_nvme(shard_dir, cache_dir)
         barrier(ctx)
-        shards = sorted(cache_dir.glob("*.tar"))
+        shards = discover_shards(cache_dir)
         if not shards:
-            raise FileNotFoundError(f"No .tar shards found in {shard_dir}")
+            raise FileNotFoundError(f"No .wds or .tar shards found in {shard_dir}")
 
         rank_shards, split_samples = partition_shards(shards, ctx.rank, ctx.world_size)
         samples = list(iter_webdataset_shards(rank_shards))

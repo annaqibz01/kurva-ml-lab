@@ -41,7 +41,7 @@ def test_svg_generator_and_shards(tmp_path: Path) -> None:
     assert manifest["total_samples"] == 6
     assert len(manifest["shards"]) == 2
 
-    streamed = list(iter_webdataset_shards(sorted(shard_dir.glob("*.tar"))))
+    streamed = list(iter_webdataset_shards(sorted(shard_dir.glob("*.wds"))))
     assert len(streamed) == 6
     for img, gt in streamed:
         assert img.shape == (128, 128, 3)

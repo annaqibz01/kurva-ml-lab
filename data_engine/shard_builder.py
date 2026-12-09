@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import tarfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -53,23 +54,29 @@ def build_webdataset_shards(
     sample_idx = 0
 
     for shard_idx in range(num_shards):
-        shard_name = f"shard-{shard_idx:06d}.tar"
+        shard_name = f"shard-{shard_idx:06d}.wds"
         shard_path = out_path / shard_name
         count_in_shard = 0
-        with tarfile.open(shard_path, "w") as tar:
-            while sample_idx < num_samples and count_in_shard < samples_per_shard:
-                sample = generate_stratified_sample(seed=base_seed + sample_idx, size=size)
-                key = f"{sample_idx:08d}"
-                _add_tar_bytes(tar, f"{key}.svg", sample.svg_text.encode("utf-8"))
-                _add_tar_bytes(tar, f"{key}.png", _encode_png(sample.clean_srgb))
-                _add_tar_bytes(tar, f"{key}.gt.zst", pack_field_tensor_zstd(sample.gt_tensor))
-                _add_tar_bytes(
-                    tar,
-                    f"{key}.json",
-                    json.dumps(sample.metadata, sort_keys=True).encode("utf-8"),
-                )
-                sample_idx += 1
-                count_in_shard += 1
+        if shard_path.exists() and shard_path.stat().st_size > 1_000_000:
+            count_in_shard = min(samples_per_shard, num_samples - sample_idx)
+            sample_idx += count_in_shard
+        else:
+            tmp_path = out_path / f"{shard_name}.tmp"
+            with tarfile.open(tmp_path, "w") as tar:
+                while sample_idx < num_samples and count_in_shard < samples_per_shard:
+                    sample = generate_stratified_sample(seed=base_seed + sample_idx, size=size)
+                    key = f"{sample_idx:08d}"
+                    _add_tar_bytes(tar, f"{key}.svg", sample.svg_text.encode("utf-8"))
+                    _add_tar_bytes(tar, f"{key}.png", _encode_png(sample.clean_srgb))
+                    _add_tar_bytes(tar, f"{key}.gt.zst", pack_field_tensor_zstd(sample.gt_tensor))
+                    _add_tar_bytes(
+                        tar,
+                        f"{key}.json",
+                        json.dumps(sample.metadata, sort_keys=True).encode("utf-8"),
+                    )
+                    sample_idx += 1
+                    count_in_shard += 1
+            os.replace(tmp_path, shard_path)
 
         digest = hashlib.sha256(shard_path.read_bytes()).hexdigest()
         shard_entries.append(

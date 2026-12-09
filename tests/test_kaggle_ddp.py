@@ -12,9 +12,8 @@ import webdataset as wds
 import models.trainer as trainer_mod
 from data_engine.shard_builder import build_webdataset_shards
 from models.ddp_utils import DistributedContext, partition_shards
-from models.trainer import build_arg_parser, train_kurva_perception
+from models.trainer import build_arg_parser, discover_shards, train_kurva_perception
 from scripts.build_kaggle_notebooks import build_all_notebooks
-from scripts.kaggle_shard_repack import repack_shard_dir
 
 
 def test_kaggle_notebooks_valid_nbformat_and_ast(tmp_path: Path) -> None:
@@ -33,12 +32,15 @@ def test_kaggle_notebooks_valid_nbformat_and_ast(tmp_path: Path) -> None:
     assert "END_SHARD = 30" in datagen_src
     assert "SAMPLES_PER_SHARD = 1000" in datagen_src
     assert "base_seed = idx * SAMPLES_PER_SHARD" in datagen_src
+    assert "shard-{idx:06d}.wds" in datagen_src
 
     train_src = "\n".join(
         c.source for c in nbformat.read(str(nb_train), as_version=4).cells if c.cell_type == "code"
     )
     assert "torchrun" in train_src
     assert "kurva_ml_lab.models.trainer" in train_src
+    assert "shard-*.wds" in train_src
+    assert "ProcessPoolExecutor" not in train_src
     assert "FEATURE_SCHEMA_VERSION" in train_src
     assert "FIELD_NUM_CHANNELS == 11" in train_src
 
@@ -55,7 +57,7 @@ def test_deterministic_shard_seed_disjointness() -> None:
 
 
 def test_partition_shards_disjoint_across_ranks(tmp_path: Path) -> None:
-    shards = [tmp_path / f"shard-{i:06d}.tar" for i in range(6)]
+    shards = [tmp_path / f"shard-{i:06d}.wds" for i in range(6)]
     r0, split0 = partition_shards(shards, rank=0, world_size=2)
     r1, split1 = partition_shards(shards, rank=1, world_size=2)
     assert not split0 and not split1
@@ -98,7 +100,7 @@ def test_multirank_shard_partition_and_rank0_only_artifacts(
             sub, num_samples=2, samples_per_shard=2, size=64, base_seed=idx * 2
         )
         shard_dir.mkdir(parents=True, exist_ok=True)
-        (sub / "shard-000000.tar").replace(shard_dir / f"shard-{idx:06d}.tar")
+        (sub / "shard-000000.wds").replace(shard_dir / f"shard-{idx:06d}.wds")
 
     observed_shards: dict[int, list[Path]] = {}
     orig_partition = trainer_mod.partition_shards
@@ -170,26 +172,19 @@ def test_multirank_shard_partition_and_rank0_only_artifacts(
     assert len(observed_shards[0]) == 2 and len(observed_shards[1]) == 2
 
 
-def test_repack_extracted_shard_dir_for_webdataset(tmp_path: Path, monkeypatch) -> None:
-    shard_dir = tmp_path / "extracted" / "shard-000000"
-    shard_dir.mkdir(parents=True)
-    expected = {
-        "00000000": {"svg": b"<svg/>", "png": b"PNG0", "gt.zst": b"ZST0", "json": b"{}"},
-        "00000001": {"svg": b"<svg/>", "png": b"PNG1", "gt.zst": b"ZST1", "json": b"{}"},
-    }
-    for key, exts in expected.items():
-        for ext, payload in exts.items():
-            (shard_dir / f"{key}.{ext}").write_bytes(payload)
+def test_wds_shard_creation_discovery_and_webdataset_iteration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    shard_dir = tmp_path / "shards"
+    build_webdataset_shards(
+        shard_dir, num_samples=4, samples_per_shard=2, size=64, base_seed=100
+    )
+    discovered = discover_shards(shard_dir)
+    assert [p.name for p in discovered] == ["shard-000000.wds", "shard-000001.wds"]
 
-    cache_dir = tmp_path / "cache"
-    tar_path = repack_shard_dir(shard_dir, cache_dir)
-    assert tar_path == cache_dir / "shard-000000.tar"
-    assert tar_path.exists()
-
-    monkeypatch.chdir(cache_dir)
-    samples = list(wds.WebDataset(tar_path.name, shardshuffle=False))
-    assert [s["__key__"] for s in samples] == ["00000000", "00000001"]
+    monkeypatch.chdir(shard_dir)
+    samples = list(wds.WebDataset("shard-{000000..000001}.wds", shardshuffle=False))
+    assert [s["__key__"] for s in samples] == ["00000000", "00000001", "00000002", "00000003"]
     for sample in samples:
-        key = sample["__key__"]
-        for ext, payload in expected[key].items():
-            assert sample[ext] == payload
+        for ext in ("svg", "png", "gt.zst", "json"):
+            assert ext in sample and len(sample[ext]) > 0

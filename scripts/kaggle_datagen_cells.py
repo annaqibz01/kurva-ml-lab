@@ -75,7 +75,7 @@ MIN_VALID_SHARD_BYTES = 1_000_000
 
 
 def _generate_one_shard(idx: int) -> str:
-    target = SHARD_OUT_DIR / f"shard-{idx:06d}.tar"
+    target = SHARD_OUT_DIR / f"shard-{idx:06d}.wds"
     if target.exists() and target.stat().st_size > MIN_VALID_SHARD_BYTES:
         return f"SKIP {target.name} ({target.stat().st_size} bytes)"
 
@@ -91,9 +91,9 @@ def _generate_one_shard(idx: int) -> str:
         size=TILE_SIZE,
         base_seed=base_seed,
     )
-    built_tar = tmp_dir / "shard-000000.tar"
-    tmp_target = SHARD_OUT_DIR / f".shard-{idx:06d}.tar.tmp"
-    shutil.move(str(built_tar), str(tmp_target))
+    built_wds = tmp_dir / "shard-000000.wds"
+    tmp_target = SHARD_OUT_DIR / f"shard-{idx:06d}.wds.tmp"
+    shutil.move(str(built_wds), str(tmp_target))
     os.replace(tmp_target, target)
     shutil.rmtree(tmp_dir, ignore_errors=True)
     return f"BUILT {target.name} ({target.stat().st_size} bytes, base_seed={base_seed})"
@@ -101,11 +101,15 @@ def _generate_one_shard(idx: int) -> str:
 
 workers = max(1, os.cpu_count() or 4)
 shard_indices = list(range(START_SHARD, END_SHARD))
-print(f"Generating {len(shard_indices)} shards across {workers} workers...")
+print(f"Generating {len(shard_indices)} .wds shards across {workers} workers...", flush=True)
 
 with ProcessPoolExecutor(max_workers=workers) as pool:
     futures = {pool.submit(_generate_one_shard, idx): idx for idx in shard_indices}
     for fut in as_completed(futures):
         print(fut.result(), flush=True)
 
-print(f"Done. Total shards in {SHARD_OUT_DIR}: {len(list(SHARD_OUT_DIR.glob('shard-*.tar')))}")"""
+wds_files = sorted(SHARD_OUT_DIR.glob("shard-*.wds"))
+assert len(wds_files) == len(shard_indices), (
+    f"Expected {len(shard_indices)} .wds shards in {SHARD_OUT_DIR}, found {len(wds_files)}"
+)
+print(f"Done. Total .wds shards in {SHARD_OUT_DIR}: {len(wds_files)}", flush=True)"""
