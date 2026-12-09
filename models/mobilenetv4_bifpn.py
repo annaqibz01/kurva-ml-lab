@@ -138,6 +138,11 @@ class KurvaPerceptionNet(nn.Module):
             _ConvBNReLU(bp_ch + stem_ch, bp_ch, ksize=3, stride=1),
             nn.Conv2d(bp_ch, self.config.out_channels, kernel_size=1),
         )
+        # Final BiFPN layer only forwards pyramid[0]; its bottom-up branch is unused.
+        if self.bifpn:
+            last_bifpn = self.bifpn[-1]
+            last_bifpn.w_bu.requires_grad_(False)
+            last_bifpn.bu_convs.requires_grad_(False)
 
     def forward(
         self, x: torch.Tensor, global_context: torch.Tensor | None = None

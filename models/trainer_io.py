@@ -129,3 +129,24 @@ def log_telemetry(
         "vram_peak_mb": round(vram_mb, 1),
     }
     print(json.dumps(rec), flush=True)
+
+
+def evaluate_val_loss(
+    model: torch.nn.Module,
+    val_batch: list[tuple[np.ndarray, np.ndarray]],
+    degrader: HigherOrderDegrader,
+    criterion: torch.nn.Module,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+) -> float:
+    """Run one no-grad validation batch and return scalar loss."""
+    model.eval()
+    with torch.no_grad():
+        vx, vgt = batch_to_tensors(val_batch, degrader, device)
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            vpred = model(vx)
+        vloss, _ = criterion(vpred.float(), vgt)
+        val = float(vloss.item())
+    del vx, vgt, vpred, vloss
+    return val

@@ -32,6 +32,7 @@ from models.mobilenetv4_bifpn import KurvaPerceptionNet
 from models.trainer_io import (
     batch_to_tensors,
     configure_line_buffered_stdout,
+    evaluate_val_loss,
     load_ckpt_if_exists,
     log_telemetry,
     save_ckpt_atomic,
@@ -108,7 +109,15 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
         base_model = KurvaPerceptionNet(cfg).to(
             device=ctx.device, memory_format=torch.channels_last
         )
-        if ctx.device.type == "cuda" and not args.smoke_test and not args.no_compile:
+        # Training loop runs without global_context; freeze FiLM projection to avoid unused grads.
+        if base_model.film is not None:
+            base_model.film.requires_grad_(False)
+        if (
+            ctx.device.type == "cuda"
+            and not args.smoke_test
+            and getattr(args, "compile", False)
+            and not args.no_compile
+        ):
             base_model = torch.compile(base_model, mode="reduce-overhead")
         model = wrap_ddp_model(base_model, ctx)
 
@@ -165,19 +174,14 @@ def train_kurva_perception(args: argparse.Namespace) -> dict[str, object]:
                     gc.collect()
                 barrier(ctx)
 
-        model.eval()
         val_batch = list(itertools.islice(iter_webdataset_shards(rank_shards[:1]), batch_size))
         if not val_batch:
             val_batch = batch
-        with torch.no_grad():
-            vx, vgt = batch_to_tensors(val_batch, degrader, ctx.device)
-            with torch.autocast(
-                device_type=ctx.device.type, dtype=ctx.amp_dtype, enabled=ctx.use_amp
-            ):
-                vpred = model(vx)
-            vloss, _ = criterion(vpred.float(), vgt)
-        val_loss = all_reduce_mean(float(vloss.item()), ctx)
-        del vx, vgt, vpred, vloss, val_batch
+        vloss = evaluate_val_loss(
+            model, val_batch, degrader, criterion, ctx.device, ctx.amp_dtype, ctx.use_amp
+        )
+        val_loss = all_reduce_mean(vloss, ctx)
+        del val_batch
         gc.collect()
 
         barrier(ctx)
@@ -226,6 +230,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-workers", type=int, default=MAX_DATALOADER_WORKERS)
     p.add_argument("--shuffle-buffer", type=int, default=DEFAULT_SHUFFLE_BUFFER)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--compile", action="store_true")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--pretrained", action="store_true")
     p.add_argument("--smoke-test", action="store_true")
