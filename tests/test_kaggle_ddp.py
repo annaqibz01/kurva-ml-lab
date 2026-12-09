@@ -17,8 +17,16 @@ from scripts.build_kaggle_notebooks import build_all_notebooks
 
 
 def test_kaggle_notebooks_valid_nbformat_and_ast(tmp_path: Path) -> None:
-    nb_datagen, nb_train = build_all_notebooks(tmp_path)
-    for nb_path in (nb_datagen, nb_train):
+    generated = build_all_notebooks(tmp_path)
+    expected_names = [
+        "01a_kurva_v3_datagen_00_10.ipynb",
+        "01b_kurva_v3_datagen_10_20.ipynb",
+        "01c_kurva_v3_datagen_20_30.ipynb",
+        "02_kurva_v3_train.ipynb",
+    ]
+    assert [p.name for p in generated] == expected_names
+
+    for nb_path in generated:
         nb = nbformat.read(str(nb_path), as_version=4)
         nbformat.validate(nb)
         code_cells = [c for c in nb.cells if c.cell_type == "code"]
@@ -26,17 +34,23 @@ def test_kaggle_notebooks_valid_nbformat_and_ast(tmp_path: Path) -> None:
         for cell in code_cells:
             ast.parse(cell.source)
 
-    datagen_nb = nbformat.read(str(nb_datagen), as_version=4)
-    datagen_src = "\n".join(c.source for c in datagen_nb.cells if c.cell_type == "code")
-    assert "START_SHARD = 0" in datagen_src
-    assert "END_SHARD = 30" in datagen_src
-    assert "SAMPLES_PER_SHARD = 1000" in datagen_src
-    assert "base_seed = idx * SAMPLES_PER_SHARD" in datagen_src
-    assert "shard-{idx:06d}.wds" in datagen_src
+    batch_specs = [
+        (generated[0], 0, 10, "kurva-v3-wds-01"),
+        (generated[1], 10, 20, "kurva-v3-wds-02"),
+        (generated[2], 20, 30, "kurva-v3-wds-03"),
+    ]
+    for nb_path, start_s, end_s, ds_name in batch_specs:
+        datagen_nb = nbformat.read(str(nb_path), as_version=4)
+        datagen_src = "\n".join(c.source for c in datagen_nb.cells if c.cell_type == "code")
+        assert f"START_SHARD = {start_s}" in datagen_src
+        assert f"END_SHARD = {end_s}" in datagen_src
+        assert "SAMPLES_PER_SHARD = 1000" in datagen_src
+        assert f'DATASET_NAME = "{ds_name}"' in datagen_src
+        assert "base_seed = idx * SAMPLES_PER_SHARD" in datagen_src
+        assert "shard-{idx:06d}.wds" in datagen_src
 
-    train_src = "\n".join(
-        c.source for c in nbformat.read(str(nb_train), as_version=4).cells if c.cell_type == "code"
-    )
+    train_nb = nbformat.read(str(generated[3]), as_version=4)
+    train_src = "\n".join(c.source for c in train_nb.cells if c.cell_type == "code")
     assert "torchrun" in train_src
     assert "kurva_ml_lab.models.trainer" in train_src
     assert "shard-*.wds" in train_src

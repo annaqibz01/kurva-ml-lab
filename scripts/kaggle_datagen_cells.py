@@ -1,18 +1,19 @@
-"""Cell definitions for Kaggle CPU shard-generation notebook (01_kurva_v3_datagen.ipynb)."""
+"""Cell definitions for Kaggle CPU shard-generation notebooks (01a/01b/01c)."""
 
 from __future__ import annotations
 
-DATAGEN_CELL_1 = """\
-# Cell 1: Environment setup and configurable shard range.
+_DATAGEN_CELL_1_TEMPLATE = """\
+# Cell 1: Environment setup and dedicated shard range ({batch_tag}).
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-START_SHARD = 0
-END_SHARD = 30
+START_SHARD = {start_shard}
+END_SHARD = {end_shard}
 SAMPLES_PER_SHARD = 1000
 TILE_SIZE = 256
+DATASET_NAME = "{dataset_name}"
 
 INPUT_ROOT = Path("/kaggle/input")
 REPO_DIR = Path("/tmp/kurva-ml-lab")
@@ -23,7 +24,7 @@ wheels = sorted(
 )
 if wheels:
     for whl in wheels:
-        print(f"Installing wheel: {whl}")
+        print(f"Installing wheel: {{whl}}")
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", str(whl)], check=True)
 else:
     print("No Linux .whl found in /kaggle/input; installing kurva-core from GitHub.")
@@ -51,10 +52,30 @@ subprocess.run(
 if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
+expected_shards = [f"shard-{{idx:06d}}.wds" for idx in range(START_SHARD, END_SHARD)]
+assert len(expected_shards) == (END_SHARD - START_SHARD) == 10, (
+    f"Expected 10 shards in batch, got {{len(expected_shards)}}"
+)
 print(
-    f"Configured shard range: [{START_SHARD}, {END_SHARD}) | "
-    f"samples/shard={SAMPLES_PER_SHARD} | tile_size={TILE_SIZE} | cpus={os.cpu_count()}"
+    f"Batch {batch_tag} -> target dataset '{{DATASET_NAME}}' | "
+    f"range=[{{START_SHARD}}, {{END_SHARD}}) | "
+    f"first={{expected_shards[0]}} last={{expected_shards[-1]}} | "
+    f"cpus={{os.cpu_count()}}",
+    flush=True,
 )"""
+
+
+def render_datagen_cell_1(
+    start_shard: int, end_shard: int, batch_tag: str, dataset_name: str
+) -> str:
+    """Render Cell 1 with hardcoded shard range and batch metadata."""
+    return _DATAGEN_CELL_1_TEMPLATE.format(
+        start_shard=start_shard,
+        end_shard=end_shard,
+        batch_tag=batch_tag,
+        dataset_name=dataset_name,
+    )
+
 
 DATAGEN_CELL_2 = """\
 # Cell 2: Deterministic parallel shard generation with atomic persistence.
@@ -108,8 +129,7 @@ with ProcessPoolExecutor(max_workers=workers) as pool:
     for fut in as_completed(futures):
         print(fut.result(), flush=True)
 
-wds_files = sorted(SHARD_OUT_DIR.glob("shard-*.wds"))
-assert len(wds_files) == len(shard_indices), (
-    f"Expected {len(shard_indices)} .wds shards in {SHARD_OUT_DIR}, found {len(wds_files)}"
-)
-print(f"Done. Total .wds shards in {SHARD_OUT_DIR}: {len(wds_files)}", flush=True)"""
+expected_paths = [SHARD_OUT_DIR / f"shard-{idx:06d}.wds" for idx in shard_indices]
+missing = [p.name for p in expected_paths if not p.exists()]
+assert not missing, f"Missing expected .wds shards: {missing}"
+print(f"Done. Verified {len(expected_paths)} .wds shards in {SHARD_OUT_DIR}.", flush=True)"""
