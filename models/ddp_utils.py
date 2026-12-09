@@ -109,8 +109,13 @@ def wrap_ddp_model(model: torch.nn.Module, ctx: DistributedContext) -> torch.nn.
     if not ctx.is_distributed:
         return model
     if ctx.device.type == "cuda":
-        return DDP(model, device_ids=[ctx.local_rank], output_device=ctx.local_rank)
-    return DDP(model)
+        return DDP(
+            model,
+            device_ids=[ctx.local_rank],
+            output_device=ctx.local_rank,
+            find_unused_parameters=True,
+        )
+    return DDP(model, find_unused_parameters=True)
 
 
 def unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
