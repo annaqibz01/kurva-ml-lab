@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -79,10 +80,40 @@ def batch_to_tensors(
     return x, gt
 
 
+def configure_line_buffered_stdout() -> None:
+    """Configure stdout for line-buffered real-time logging."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(line_buffering=True)
+
+
+def get_process_rss_mb() -> float:
+    """Return current process resident set size (RSS) in MB."""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        return float(psutil.Process(os.getpid()).memory_info().rss) / (1024 * 1024)
+    except Exception:
+        pass
+    status_path = Path("/proc/self/status")
+    if status_path.exists():
+        for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return float(int(parts[1])) / 1024.0
+    return 0.0
+
+
 def log_telemetry(
-    step: int, loss_total: float, img_per_sec: float, elapsed: float, device: torch.device
+    step: int,
+    loss_total: float,
+    img_per_sec: float,
+    elapsed: float,
+    device: torch.device,
+    lr: float = 0.0,
 ) -> None:
-    """Print JSON telemetry line for the current step."""
+    """Print JSON telemetry line for the current step with flush=True."""
     vram_mb = (
         float(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
         if device.type == "cuda"
@@ -90,8 +121,10 @@ def log_telemetry(
     )
     rec = {
         "step": step,
-        "loss_total": round(loss_total, 5),
-        "img_per_sec": round(img_per_sec, 1),
+        "loss": round(loss_total, 5),
+        "lr": lr,
+        "samples_per_sec": round(img_per_sec, 1),
+        "rss_mb": round(get_process_rss_mb(), 1),
         "elapsed_s": round(elapsed, 2),
         "vram_peak_mb": round(vram_mb, 1),
     }

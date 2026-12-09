@@ -88,7 +88,19 @@ print(
 
 TRAIN_CELL_2 = """\
 # Cell 2: Multi-GPU DDP training execution via torchrun.
+import os
 import subprocess
+
+env = os.environ.copy()
+env.update(
+    {
+        "PYTHONUNBUFFERED": "1",
+        "NCCL_P2P_DISABLE": "1",
+        "NCCL_IB_DISABLE": "1",
+        "TORCH_NCCL_ASYNC_ERROR_HANDLING": "1",
+    }
+)
+os.environ.update(env)
 
 cmd = [
     "torchrun",
@@ -113,8 +125,8 @@ cmd = [
     "--export-dir",
     "/kaggle/working/kurva_v3/exports",
 ]
-print("Launching:", " ".join(cmd))
-subprocess.run(cmd, check=True)"""
+print("Launching:", " ".join(cmd), flush=True)
+subprocess.run(cmd, env=env, check=True)"""
 
 TRAIN_CELL_3 = """\
 # Cell 3: ONNX schema parity check and release zip packaging.
